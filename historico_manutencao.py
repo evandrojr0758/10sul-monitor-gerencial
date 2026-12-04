@@ -194,6 +194,23 @@ def _render_recorrencias(base, agora):
         [motivo for motivo in resumo.index if motivo != motivo_ponta],
         key=lambda motivo: (-int(resumo.loc[motivo]), str(motivo)))
     st.caption('Clique em um alerta para ver as carretas e as descrições das paradas.')
+    st.markdown('''
+    <style>
+    .st-key-historico_alertas_paradas_7d div[data-testid="stButton"] > button {
+        background:#ffebee!important;color:#a52a35!important;
+        border:1px solid #f7cbd1!important;border-radius:12px!important;
+        padding:20px 24px!important;text-align:left!important;
+        justify-content:flex-start!important;min-height:90px!important;
+        height:auto!important;white-space:normal!important;
+    }
+    .st-key-historico_alertas_paradas_7d div[data-testid="stButton"] > button p {
+        font-size:18px!important;font-weight:600!important;text-align:left!important;
+    }
+    .st-key-historico_alertas_paradas_7d div[data-testid="stButton"] > button:hover {
+        background:#ffdce1!important;border-color:#b42332!important;
+    }
+    </style>
+    ''', unsafe_allow_html=True)
     with st.container(key='historico_alertas_paradas_7d'):
         for motivo in ordem:
             quantidade = int(resumo.loc[motivo])
