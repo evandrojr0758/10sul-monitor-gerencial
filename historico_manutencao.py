@@ -1,4 +1,5 @@
 """Consulta independente do historico de manutencao da frota."""
+import re
 import unicodedata
 from html import escape
 
@@ -114,7 +115,100 @@ def _preparar_historico(df, converter_hora, norm_frota):
     return df
 
 
-def render_consulta(carregar, converter_hora, norm_frota, inconsistencias_asn, *, carregar_resumo=None):
+def _motivos_recorrencia(descricao):
+    """Classifica pela descrição, seguindo os mesmos grupos do Monitor Gerencial."""
+    texto = '' if pd.isna(descricao) else str(descricao)
+    texto = unicodedata.normalize('NFKD', texto.upper()).encode('ascii', 'ignore').decode()
+    regras = {
+        'intervenções em ponta de lona': r'\bPONT\w*\b.{0,25}\bLONAS?\b|\bLONAS?\b.{0,25}\bPONT\w*\b',
+        'travamento de rodeiro': r'\b(?:RODEIR\w*|RODAS?|CUBOS?)\b.{0,45}\b(?:TRAV\w*|BLOQUE\w*)\b|\b(?:TRAV\w*|BLOQUE\w*)\b.{0,45}\b(?:RODEIR\w*|RODAS?|CUBOS?)\b',
+        'problemas no sistema de freio': r'\b(?:FREI\w*|CATRACA\w*|CUICA\w*|LONAS?\b.{0,15}\bFREIO)\b',
+        'problemas no rodeiro / cubo / rolamento': r'\b(?:RODEIR\w*|CUBOS?|ROLAMENT\w*)\b',
+        'problemas na suspensão / bolsas': r'\b(?:SUSPENS\w*|BOLSAS?|AMORTECED\w*|MOLAS?)\b',
+        'problemas no sistema pneumático / ar': r'\b(?:PNEUMATIC\w*|COMPRESSOR\w*)\b|\bVAZ\w*\b.{0,25}\bAR\b|\b(?:MANGUEIR\w*|CONEX\w*|VALVUL\w*)\b.{0,25}\bAR\b',
+        'problemas elétricos / iluminação': r'\b(?:ELETR\w*|ILUMIN\w*|LANTERN\w*|LUZ\w*|FAROL\w*|CHICOTE\w*|CORUJA\w*)\b',
+        'problemas na estrutura / solda': r'\b(?:SOLD\w*|TRINC\w*|ESTRUT\w*|CHASSI\w*|SUPORTE\w*)\b',
+        'problemas nos pneus': r'\b(?:PNEUS?|BORRACH\w*)\b',
+    }
+    motivos = [nome for nome, padrao in regras.items() if re.search(padrao, texto)]
+    if 'intervenções em ponta de lona' in motivos and 'problemas no sistema de freio' in motivos:
+        motivos.remove('problemas no sistema de freio')
+    if 'travamento de rodeiro' in motivos and 'problemas no rodeiro / cubo / rolamento' in motivos:
+        motivos.remove('problemas no rodeiro / cubo / rolamento')
+    return motivos or ['outros motivos / descrição a conferir']
+
+
+def _paradas_recorrentes_sete_dias(base, agora):
+    """Aplica os critérios do Monitor: SOS/CNP, ARA, carreta e OS não excluída."""
+    b = base.copy()
+    for coluna in ['os_id', 'frota', 'evento', 'modal', 'descricao']:
+        if coluna not in b:
+            b[coluna] = ''
+    for coluna in ['parada', 'inicio']:
+        b[coluna] = pd.to_datetime(b[coluna], errors='coerce')
+    b['frota'] = b['frota'].fillna('').astype(str).str.strip().str.upper().str.replace(r'^GO\s*', '', regex=True).str.replace(r'\.0$', '', regex=True)
+    b['os_id'] = b['os_id'].fillna('').astype(str).str.strip()
+    evento = b['evento'].fillna('').astype(str).str.upper().map(
+        lambda v: unicodedata.normalize('NFKD', v).encode('ascii', 'ignore').decode())
+    elegivel = evento.str.match(r'^\s*(?:SOS|CNP)\b') | (
+        evento.str.contains('CORRETIV', regex=False) & evento.str.contains(r'\b(?:NAO|N)\s*PROG'))
+    b['data_parada_alerta'] = b['parada'].fillna(b['inicio'])
+    excluida = b.get('excluida_asn', pd.Series(False, index=b.index)).fillna(False).astype(bool)
+    unidade = b.get('unidade', pd.Series('ARA', index=b.index)).fillna('').astype(str).str.strip().str.upper()
+    especiais = {'13169', '13241', '11003', '11001', '11007', '11009'}
+    b = b.loc[elegivel & ~excluida & unidade.eq('ARA') & b['frota'].ne('')
+              & ~b['frota'].isin(especiais)
+              & ~b['modal'].fillna('').astype(str).str.contains('CAVALO', case=False)
+              & b['data_parada_alerta'].ge(agora - pd.Timedelta(days=7))
+              & b['data_parada_alerta'].le(agora)].copy()
+    b['_chave_os_alerta'] = b['os_id'].where(b['os_id'].ne(''), b['data_parada_alerta'].astype(str))
+    b = b.drop_duplicates(['_chave_os_alerta', 'frota'], keep='last')
+    b['motivo_alerta'] = b['descricao'].map(_motivos_recorrencia)
+    return b.explode('motivo_alerta')
+
+
+@st.dialog('🚨 Carretas do alerta — últimos 7 dias', width='large')
+def _modal_recorrencia(motivo, relacao):
+    st.markdown(f'**{motivo.capitalize()}**')
+    st.caption(f"{relacao['frota'].nunique()} carretas distintas • {len(relacao)} paradas / OS")
+    relacao = relacao.sort_values('data_parada_alerta', ascending=False)
+    tabela = relacao[['os_id', 'frota', 'data_parada_alerta', 'descricao']].copy()
+    tabela['data_parada_alerta'] = tabela['data_parada_alerta'].dt.strftime('%d/%m/%Y %H:%M')
+    tabela = tabela.rename(columns={'os_id': 'ID', 'frota': 'FROTA', 'data_parada_alerta': 'DATA DA PARADA', 'descricao': 'DESCRIÇÃO'})
+    st.dataframe(tabela, hide_index=True, use_container_width=True,
+                 column_config={'DESCRIÇÃO': st.column_config.TextColumn('DESCRIÇÃO', width='large')})
+    st.caption('Toque ou dê dois cliques na descrição para consultar o texto completo.')
+
+
+def _render_recorrencias(base, agora):
+    detalhes = _paradas_recorrentes_sete_dias(base, agora)
+    st.markdown('### 🚨 ATENÇÃO, LIDERANÇA — PARADAS NOS ÚLTIMOS 7 DIAS')
+    if detalhes.empty:
+        st.caption('Nenhuma parada de carreta registrada nos últimos sete dias.')
+        return
+    resumo = detalhes.groupby('motivo_alerta')['frota'].nunique()
+    motivo_ponta = 'intervenções em ponta de lona'
+    if motivo_ponta in resumo.index:
+        resumo.loc[motivo_ponta] = len(detalhes.loc[detalhes['motivo_alerta'].eq(motivo_ponta)])
+    ordem = ([motivo_ponta] if motivo_ponta in resumo.index else []) + sorted(
+        [motivo for motivo in resumo.index if motivo != motivo_ponta],
+        key=lambda motivo: (-int(resumo.loc[motivo]), str(motivo)))
+    st.caption('Clique em um alerta para ver as carretas e as descrições das paradas.')
+    with st.container(key='historico_alertas_paradas_7d'):
+        for motivo in ordem:
+            quantidade = int(resumo.loc[motivo])
+            if motivo == motivo_ponta:
+                rotulo = f'🚨 ATENÇÃO: {quantidade} intervenções em ponta de lona nos últimos sete dias.  ›'
+            else:
+                verbo = 'parou' if quantidade == 1 else 'pararam'
+                carreta = 'carreta' if quantidade == 1 else 'carretas'
+                rotulo = f'🚨 ATENÇÃO: {quantidade} {carreta} {verbo} por {motivo} nos últimos sete dias.  ›'
+            if st.button(rotulo, key=f'historico_alerta_7d_{motivo}', use_container_width=True):
+                _modal_recorrencia(motivo, detalhes.loc[detalhes['motivo_alerta'].eq(motivo)].copy())
+    st.caption('CNP e SOS • Unidade ARA • janela móvel de 7 dias • carretas distintas por motivo; uma carreta pode aparecer em mais de um grupo.')
+
+
+def render_consulta(carregar, converter_hora, norm_frota, inconsistencias_asn, *, carregar_resumo=None, carregar_recorrencias=None):
     agora = pd.Timestamp.now(tz='America/Sao_Paulo').tz_localize(None)
     try:
         if carregar_resumo is None:
@@ -125,8 +219,13 @@ def render_consulta(carregar, converter_hora, norm_frota, inconsistencias_asn, *
             atualizado_em = base.attrs.get('sincronizado_em')
             df = _preparar_historico(base, converter_hora, norm_frota)
             atrasadas = listar_frotas_atrasadas(df, agora)
+            dados_recorrencias = df
         else:
             atrasadas, atualizado_em = carregar_resumo()
+            try:
+                dados_recorrencias = _preparar_historico(carregar_recorrencias(), converter_hora, norm_frota) if carregar_recorrencias else None
+            except Exception:
+                dados_recorrencias = None
     except Exception:
         st.error('Não foi possível carregar o histórico. Tente novamente.')
         st.stop()
@@ -337,6 +436,10 @@ def render_consulta(carregar, converter_hora, norm_frota, inconsistencias_asn, *
             modal_historico_frota(selecionada)
 
     render_consulta_rapida()
+    if dados_recorrencias is None:
+        st.warning('Não foi possível atualizar os alertas de recorrência agora. Tente novamente em alguns instantes.')
+    else:
+        _render_recorrencias(dados_recorrencias, agora)
     if pd.notna(sincronizado_em):
         st.caption(f"Última atualização da Lista ASN: {sincronizado_em:%d/%m/%Y às %H:%M} (horário de Brasília)")
     st.markdown(
