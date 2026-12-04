@@ -1087,6 +1087,7 @@ if HISTORICO_ONLY:
     render_consulta(
         carregar_historico, _hora_brasilia, norm_frota, _inconsistencias_asn,
         carregar_resumo=carregar_resumo_historico_neon if HISTORICO_NEON_DATABASE_URL else None,
+        carregar_recorrencias=carregar,
     )
 
 # Consulta de leitura por GO para o aplicativo do socorro, usando os Secrets existentes.
