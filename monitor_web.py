@@ -2774,6 +2774,117 @@ def modal_os_abertas(titulo, dados, card_id):
             texto_aviso = _mensagem_liberacao(registro["frota"], registro["evento"], existente)
             st.link_button("Avisar cliente no WhatsApp", "https://wa.me/?text=" + quote(texto_aviso))
 
+
+def _gerar_relatorio_acima_sla_pdf(dados_itr, dados_revisao):
+    from io import BytesIO
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.lib.pagesizes import landscape, A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+
+    memoria = BytesIO()
+    documento = SimpleDocTemplate(
+        memoria, pagesize=landscape(A4),
+        leftMargin=10*mm, rightMargin=10*mm,
+        topMargin=13*mm, bottomMargin=14*mm,
+    )
+    estilos = getSampleStyleSheet()
+    titulo = ParagraphStyle(
+        "sla_titulo", parent=estilos["Title"], fontName="Helvetica-Bold",
+        fontSize=16, leading=20, textColor=colors.HexColor("#10284a"),
+        alignment=TA_CENTER, spaceAfter=4*mm,
+    )
+    subtitulo = ParagraphStyle(
+        "sla_subtitulo", parent=estilos["Normal"], fontSize=8,
+        textColor=colors.HexColor("#667085"), alignment=TA_CENTER,
+    )
+    secao = ParagraphStyle(
+        "sla_secao", parent=estilos["Heading2"], fontName="Helvetica-Bold",
+        fontSize=12, leading=15, textColor=colors.HexColor("#10284a"),
+        spaceBefore=5*mm, spaceAfter=2*mm,
+    )
+    celula = ParagraphStyle(
+        "sla_celula", parent=estilos["Normal"], fontName="Helvetica",
+        fontSize=6.5, leading=8,
+    )
+    cabecalho = ParagraphStyle(
+        "sla_cabecalho", parent=celula, fontName="Helvetica-Bold",
+        textColor=colors.white,
+    )
+    agora_pdf = pd.Timestamp.now(tz="America/Sao_Paulo")
+    itens = [
+        Paragraph("10 SUL | CARRETAS ACIMA DO SLA", titulo),
+        Paragraph(f"Relatório emitido em {agora_pdf.strftime('%d/%m/%Y às %H:%M')} · Situação no momento da emissão", subtitulo),
+        Spacer(1, 3*mm),
+    ]
+
+    def texto_seguro(valor, vazio="—"):
+        if valor is None or pd.isna(valor) or str(valor).strip() == "":
+            return vazio
+        return escape(str(valor).strip())
+
+    def montar_secao(nome, dados):
+        dados = dados.copy()
+        dados = dados.sort_values(["horas_aberto", "frota"], ascending=[False, True])
+        itens.append(Paragraph(f"{nome} — {len(dados)} ocorrência(s)", secao))
+        if dados.empty:
+            itens.append(Paragraph("Nenhuma carreta acima do SLA neste tipo.", celula))
+            return
+        colunas = ["FROTA", "EVENTO", "UNIDADE", "PARADA", "INÍCIO", "TEMPO ABERTO", "SLA", "EXCESSO", "DESCRIÇÃO"]
+        linhas = [[Paragraph(c, cabecalho) for c in colunas]]
+        for _, registro in dados.iterrows():
+            parada = _hora_brasilia(registro.get("parada"))
+            inicio = _hora_brasilia(registro.get("inicio_mon"))
+            hora_parada = parada.strftime("%d/%m/%Y %H:%M") if pd.notna(parada) else "—"
+            hora_inicio = inicio.strftime("%d/%m/%Y %H:%M") if pd.notna(inicio) else "—"
+            tempo = float(registro.get("horas_aberto") or 0)
+            sla_horas = float(registro.get("sla_h") or 0)
+            linhas.append([
+                Paragraph(texto_seguro(norm_frota(registro.get("frota"))), celula),
+                Paragraph(texto_seguro(registro.get("evento")), celula),
+                Paragraph(texto_seguro(registro.get("unidade")), celula),
+                Paragraph(hora_parada, celula),
+                Paragraph(hora_inicio, celula),
+                Paragraph(hhmm(tempo), celula),
+                Paragraph(hhmm(sla_horas), celula),
+                Paragraph(hhmm(max(0, tempo-sla_horas)), celula),
+                Paragraph(texto_seguro(registro.get("descricao")), celula),
+            ])
+        tabela = Table(
+            linhas,
+            colWidths=[17*mm, 25*mm, 18*mm, 31*mm, 31*mm, 23*mm, 18*mm, 20*mm, 77*mm],
+            repeatRows=1, hAlign="LEFT",
+        )
+        tabela.setStyle(TableStyle([
+            ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#183C5A")),
+            ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor("#F4F8FC")]),
+            ("GRID", (0,0), (-1,-1), 0.25, colors.HexColor("#D8E1EA")),
+            ("VALIGN", (0,0), (-1,-1), "TOP"),
+            ("LEFTPADDING", (0,0), (-1,-1), 4),
+            ("RIGHTPADDING", (0,0), (-1,-1), 4),
+            ("TOPPADDING", (0,0), (-1,-1), 4),
+            ("BOTTOMPADDING", (0,0), (-1,-1), 4),
+        ]))
+        itens.extend([tabela, Spacer(1, 2*mm)])
+
+    montar_secao("ITR · SLA de 12 horas", dados_itr)
+    montar_secao("REVISÃO · SLA de 24 horas", dados_revisao)
+
+    def rodape(canvas, doc):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 7)
+        canvas.setFillColor(colors.HexColor("#667085"))
+        canvas.drawString(10*mm, 8*mm, "10 Sul | Monitor Gerencial")
+        canvas.drawRightString(287*mm, 8*mm, f"Página {doc.page}")
+        canvas.restoreState()
+
+    documento.build(itens, onFirstPage=rodape, onLaterPages=rodape)
+    return memoria.getvalue()
+
+
 cards=[
     (len(mon),"🔧 EM MANUTENÇÃO","",mon),
     (int(mcnp.sum()),"🚨 CNP ABERTAS","red",mon[mcnp]),
@@ -2891,6 +3002,21 @@ def render_cards_oficina():
                     st.markdown(sos_detalhes_card, unsafe_allow_html=True)
 
 render_cards_oficina()
+
+relatorio_sla_itr = mon.loc[mon["acima_sla"] & mitr].copy()
+relatorio_sla_revisao = mon.loc[mon["acima_sla"] & mrev].copy()
+try:
+    pdf_acima_sla = _gerar_relatorio_acima_sla_pdf(relatorio_sla_itr, relatorio_sla_revisao)
+    st.download_button(
+        "📄 Baixar relatório PDF — ITR e Revisão acima do SLA",
+        data=pdf_acima_sla,
+        file_name=f"RELATORIO_ACIMA_SLA_{pd.Timestamp.now(tz='America/Sao_Paulo').strftime('%Y%m%d_%H%M')}.pdf",
+        mime="application/pdf",
+        key="baixar_relatorio_acima_sla_itr_revisao",
+        use_container_width=True,
+    )
+except Exception as exc:
+    st.warning(f"Não foi possível preparar o relatório de SLA em PDF: {exc}")
 
 # Médias ITR e Revisão imediatamente abaixo dos cards Oficina Agora.
 render_medias_supervisor()
