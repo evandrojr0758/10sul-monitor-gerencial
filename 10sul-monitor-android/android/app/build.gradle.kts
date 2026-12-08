@@ -7,8 +7,8 @@ android {
         applicationId = "br.com.dezsul.monitoroffline"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.10.0"
+        versionCode = 13
+        versionName = "1.13.0"
     }
 }
 
