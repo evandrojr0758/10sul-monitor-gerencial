@@ -225,7 +225,14 @@ def _render_recorrencias(base, agora):
     st.caption('CNP e SOS • Unidade ARA • janela móvel de 7 dias • carretas distintas por motivo; uma carreta pode aparecer em mais de um grupo.')
 
 
+@st.fragment(run_every=300)
+def _manter_historico_ativo():
+    """Mantém atividade na sessão, sem recarregar a tela ou consultar o banco."""
+    pass
+
+
 def render_consulta(carregar, converter_hora, norm_frota, inconsistencias_asn, *, carregar_resumo=None, carregar_recorrencias=None):
+    _manter_historico_ativo()
     agora = pd.Timestamp.now(tz='America/Sao_Paulo').tz_localize(None)
     try:
         if carregar_resumo is None:
